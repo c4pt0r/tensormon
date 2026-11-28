@@ -1,0 +1,554 @@
+#!/usr/bin/env python3
+"""
+tensormon — an nvidia-smi-style CPU/GPU/tensor-engine monitor for Apple Silicon.
+
+Shows a live dashboard of:
+  - CPU usage (overall, user/sys split, load average)
+  - Memory (used/wired/compressed, swap)
+  - GPU utilization (Device/Tiler/Renderer %, in-use/allocated memory, core count)
+  - Battery / power source
+  - Top processes by CPU (current %, not lifetime average)
+
+Works without sudo. ANE (Apple Neural Engine) power/duty-cycle is NOT exposed
+to unprivileged processes; on macOS it requires:
+    sudo powermetrics --samplers ane_power,gpu_power -n 1
+
+Usage:
+  tensormon              live dashboard (requires a tty, q to quit)
+  tensormon --once       single snapshot, print and exit
+  tensormon --json       machine-readable snapshot
+  tensormon --interval 2 live dashboard, refresh every 2s
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import termios
+import tty
+from datetime import datetime
+
+VERSION = "1.0.0"
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+def run(cmd, timeout=20):
+    """Run a command, return stdout (str) or '' on failure."""
+    try:
+        out = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout, errors="replace"
+        )
+        return out.stdout or ""
+    except Exception:
+        return ""
+
+
+def human_bytes(n):
+    """Format bytes as GiB/MiB etc."""
+    try:
+        n = float(n)
+    except Exception:
+        return "?"
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if abs(n) < 1024 or unit == "TiB":
+            if unit == "B":
+                return f"{n:.0f} {unit}"
+            return f"{n:.1f} {unit}"
+        n /= 1024.0
+    return f"{n:.1f} TiB"
+
+
+def parse_size(s):
+    """Parse top/vm-style sizes like '41G', '9797M', '1.5G' into bytes."""
+    s = s.strip().rstrip("+").rstrip("-")
+    m = re.match(r"^([\d.]+)\s*([KMGTP]?)(?:i?B)?$", s, re.I)
+    if not m:
+        return None
+    num = float(m.group(1))
+    unit = m.group(2).upper()
+    mult = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4, "P": 1024**5}[unit]
+    return int(num * mult)
+
+
+# ---------------------------------------------------------------------------
+# data collection
+# ---------------------------------------------------------------------------
+
+def get_chip_info():
+    """Chip name + core counts per performance tier."""
+    info = {"name": "Apple Silicon", "tiers": [], "cores": 0}
+
+    # chip name from ioreg model field
+    io = run(["ioreg", "-r", "-w", "0", "-c", "IOAccelerator"], timeout=15)
+    m = re.search(r'"model"\s*=\s*"([^"]+)"', io or "")
+    if m:
+        info["name"] = m.group(1)
+
+    total = 0
+    for tier in ("0", "1"):
+        name = run(["sysctl", "-n", f"hw.perflevel{tier}.name"]).strip()
+        cores = run(["sysctl", "-n", f"hw.perflevel{tier}.physicalcpu"]).strip()
+        try:
+            cores = int(cores)
+        except Exception:
+            continue
+        if name and cores:
+            info["tiers"].append({"name": name, "cores": cores})
+            total += cores
+    if total:
+        info["cores"] = total
+    else:
+        try:
+            info["cores"] = int(run(["sysctl", "-n", "hw.ncpu"]).strip() or 0)
+        except Exception:
+            info["cores"] = 0
+    return info
+
+
+def get_top_snapshot(top_n, sample_interval=1):
+    """Run top and return the latest sample block."""
+    import subprocess as sp
+    proc = None
+    raw = ""
+    try:
+        proc = sp.Popen(
+            ["top", "-l", "2", "-s", str(int(sample_interval)), "-n", str(top_n + 1),
+             "-o", "cpu", "-ncols", "200"],
+            stdout=sp.PIPE, stderr=sp.DEVNULL, text=True,
+        )
+        raw = proc.communicate(timeout=sample_interval + 15)[0] or ""
+    except Exception:
+        raw = ""
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+    if not raw:
+        return None
+    # split into per-sample blocks and keep the last (most recent) one
+    blocks = [b for b in raw.split("Processes:") if b.strip()]
+    if not blocks:
+        return None
+    block = blocks[-1]
+
+    lines = [ln for ln in block.strip().splitlines() if ln.strip()]
+    data = {
+        "loadavg": None,
+        "cpu_user": None, "cpu_sys": None, "cpu_idle": None, "cpu_usage": None,
+        "physmem": None, "swap": None, "processes": None,
+        "rows": [],
+    }
+    # table rows live after the "PID" header line
+    table_start = None
+    for i, ln in enumerate(lines):
+        if ln.lstrip().startswith("PID"):
+            table_start = i
+            break
+    header_lines = lines[:table_start] if table_start else lines
+    table_lines = lines[table_start + 1:] if table_start else []
+
+    for ln in header_lines:
+        ln_s = ln.strip()
+        m = re.match(r"Load\s*Avg:\s*([\d.,\s]+)", ln_s)
+        if m:
+            parts = [p.strip() for p in m.group(1).split(",") if p.strip()]
+            try:
+                data["loadavg"] = tuple(float(p) for p in parts[:3])
+            except Exception:
+                pass
+        m = re.match(r"CPU usage:\s*([\d.]+)%\s*user\s*,\s*([\d.]+)%\s*sys\s*,\s*([\d.]+)%\s*idle", ln_s)
+        if m:
+            u, s, i_ = float(m.group(1)), float(m.group(2)), float(m.group(3))
+            data["cpu_user"], data["cpu_sys"], data["cpu_idle"] = u, s, i_
+            data["cpu_usage"] = max(0.0, 100.0 - i_)
+        m = re.match(r"PhysMem:\s*([\d.]+)\s*([KMGTP])\s*used\s*\(([\d.]+)\s*([KMGTP])?\s*wired\s*,\s*([\d.]+)\s*([KMGTP])?\s*compressor\)\s*,\s*([\d.]+)\s*([KMGTP])?\s*unused\.?", ln_s)
+        if m:
+            used_n, used_u, wired_n, wired_u, comp_n, comp_u, unused_n, unused_u = m.groups()
+            data["physmem"] = {
+                "used_bytes": parse_size(f"{used_n}{used_u}"),
+                "wired_bytes": parse_size(f"{wired_n}{wired_u or 'M'}") if wired_u else None,
+                "compressor_bytes": parse_size(f"{comp_n}{comp_u or 'M'}") if comp_u else None,
+                "unused_bytes": parse_size(f"{unused_n}{unused_u or 'M'}") if unused_u else None,
+            }
+        m = re.match(r"(\d+)\s*total", ln_s)
+        if m:
+            data["processes_total"] = int(m.group(1))
+
+    own_pid = os.getpid()
+    top_pid = proc.pid if proc is not None else None
+
+    full_names = {}
+    try:
+        ps_out = run(["ps", "-A", "-o", "pid=,command="], timeout=10)
+        for m in re.finditer(r"^\s*(\d+)\s+(.+?)\s*$", ps_out, re.M):
+            full_names[int(m.group(1))] = m.group(2).strip().split()[0].split("/")[-1]
+    except Exception:
+        pass
+
+    for ln in table_lines:
+        tokens = ln.split()
+        if len(tokens) < 4:
+            continue
+        try:
+            pid = int(tokens[0])
+            pct = float(tokens[2])
+        except Exception:
+            continue
+        if pid == own_pid or pid == top_pid:
+            continue
+        full_cmd = full_names.get(pid, "")
+        mem = None
+        for tok in tokens[7:9]:
+            sz = parse_size(tok)
+            if sz is not None:
+                mem = sz
+                break
+        data["rows"].append({
+            "pid": pid,
+            "command": full_cmd or (tokens[1] if len(tokens) > 1 else "?"),
+            "cpu": pct,
+            "mem_bytes": mem,
+            "state": next((t for t in tokens if t in ("running", "sleeping", "idle", "waiting")), "?"),
+        })
+
+    data["processes"] = data.get("processes_total")
+    data["rows"].sort(key=lambda r: -r["cpu"])
+    data["rows"] = data["rows"][:top_n]
+    return data
+
+
+def get_gpu():
+    """GPU stats from ioreg."""
+    io = run(["ioreg", "-r", "-w", "0", "-c", "IOAccelerator"], timeout=15)
+    if not io:
+        return None
+
+    def num(key):
+        m = re.search(r'"' + re.escape(key) + r'"\s*=\s*(-?[\d.]+)', io)
+        return float(m.group(1)) if m else None
+
+    def intnum(key):
+        v = num(key)
+        return int(v) if v is not None else None
+
+    m_model = re.search(r'"model"\s*=\s*"([^"]+)"', io)
+
+    return {
+        "device_util": intnum("Device Utilization %"),
+        "tiler_util": intnum("Tiler Utilization %"),
+        "renderer_util": intnum("Renderer Utilization %"),
+        "in_use_bytes": intnum("In use system memory"),
+        "alloc_bytes": intnum("Alloc system memory"),
+        "cores": intnum("gpu-core-count"),
+        "model": m_model.group(1) if m_model else None,
+    }
+
+
+def get_memory_total():
+    v = run(["sysctl", "-n", "hw.memsize"]).strip()
+    try:
+        return int(v)
+    except Exception:
+        return None
+
+
+def get_swap():
+    v = run(["sysctl", "vm.swapusage"]).strip()
+    m = re.search(r"total\s*=\s*([\d.]+)([MGTP]?)\s*used\s*=\s*([\d.]+)([MGTP]?)\s*free", v)
+    if not m:
+        return None
+    return {
+        "total_bytes": parse_size(f"{m.group(1)}{m.group(2) or 'M'}"),
+        "used_bytes": parse_size(f"{m.group(3)}{m.group(4) or 'M'}"),
+    }
+
+
+def get_battery():
+    v = run(["pmset", "-g", "batt"])
+    out = {"percent": None, "charging": None, "source": None}
+    m = re.search(r"(\d+)%", v or "")
+    if m:
+        out["percent"] = int(m.group(1))
+    out["charging"] = "charging" in (v or "").lower()
+    m = re.search(r"Now drawing from '([^']+)'", v or "")
+    out["source"] = m.group(1) if m else None
+    return out
+
+
+def collect_snapshot(top_n, sample_interval):
+    chip = get_chip_info()
+    top = get_top_snapshot(top_n, sample_interval) or {}
+    gpu = get_gpu()
+    return {
+        "timestamp": datetime.now().strftime("%Y/%m/%d %H:%M:%S"),
+        "chip": chip,
+        "cpu": {
+            "user": top.get("cpu_user"),
+            "sys": top.get("cpu_sys"),
+            "idle": top.get("cpu_idle"),
+            "usage": top.get("cpu_usage"),
+            "loadavg": top.get("loadavg"),
+        },
+        "memory": {
+            "total_bytes": get_memory_total(),
+            "used_bytes": (top.get("physmem") or {}).get("used_bytes"),
+            "wired_bytes": (top.get("physmem") or {}).get("wired_bytes"),
+            "compressor_bytes": (top.get("physmem") or {}).get("compressor_bytes"),
+            "unused_bytes": (top.get("physmem") or {}).get("unused_bytes"),
+            "swap": get_swap(),
+        },
+        "gpu": gpu,
+        "battery": get_battery(),
+        "processes": top.get("rows", []),
+        "processes_total": top.get("processes") or 0,
+    }
+
+
+# ---------------------------------------------------------------------------
+# rendering
+# ---------------------------------------------------------------------------
+
+class Renderer:
+    def __init__(self, color=True, width=100):
+        self.color = color
+        self.width = width
+
+    def _c(self, code, text):
+        if not self.color:
+            return text
+        return f"\033[{code}m{text}\033[0m"
+
+    def bold(self, text):
+        return self._c("1", text)
+
+    def dim(self, text):
+        return self._c("2", text)
+
+    def bar(self, pct, width=24):
+        pct = max(0.0, min(100.0, pct))
+        filled = int(round(pct / 100.0 * width))
+        filled = max(0, min(width, filled))
+        inner = "█" * filled + "░" * (width - filled)
+        if pct >= 85:
+            inner = self._c("1;31", inner)
+        elif pct >= 60:
+            inner = self._c("33", inner)
+        else:
+            inner = self._c("32", inner)
+        return inner
+
+    def section(self, title, body_lines, width=None):
+        width = width or self.width
+        out = [self.bold(title)]
+        for i, ln in enumerate(body_lines):
+            out.append("  " + ln)
+        return out
+
+
+def render_snapshot(s, r, width=None):
+    width = width or r.width
+    lines = []
+
+    chip = s["chip"]
+    tier_txt = " · ".join(f'{t["cores"]} {t["name"]}' for t in chip.get("tiers", []))
+    hdr = f'{chip.get("name", "Apple Silicon")} · {chip.get("cores", 0)} cores ({tier_txt})'
+    lines.append(r.bold(f"tensormon  {r.dim(s['timestamp'])}  {r.dim(hdr)}"))
+    lines.append(r.dim("─" * max(40, width)))
+
+    # CPU
+    cpu = s["cpu"]
+    usage = cpu.get("usage")
+    if usage is None:
+        cpu_line = "CPU  unavailable (top failed)"
+    else:
+        u = cpu.get("user") or 0.0
+        s_ = cpu.get("sys") or 0.0
+        idle = cpu.get("idle") or 0.0
+        load = cpu.get("loadavg")
+        load_txt = f"load {load[0]:.2f} {load[1]:.2f} {load[2]:.2f}" if load else "load ?"
+        cpu_line = (f"CPU  {r.bar(usage, 22)} {usage:5.1f}%  "
+                    + r.dim(f"user {u:4.1f}% · sys {s_:4.1f}% · idle {idle:4.1f}%")
+                    + f"  {r.dim(load_txt)}")
+    lines.append(cpu_line)
+
+    # Memory
+    mem = s["memory"]
+    tot = mem.get("total_bytes")
+    used = mem.get("used_bytes")
+    if tot and used:
+        pct = used / tot * 100
+        wired = human_bytes(mem.get("wired_bytes")) if mem.get("wired_bytes") else "?"
+        comp = human_bytes(mem.get("compressor_bytes")) if mem.get("compressor_bytes") else "?"
+        swap = mem.get("swap") or {}
+        swap_txt = ""
+        if swap.get("total_bytes"):
+            swap_txt = f"  swap {human_bytes(swap.get('used_bytes'))}/{human_bytes(swap.get('total_bytes'))}"
+        lines.append(f"MEM  {r.bar(pct, 22)} {pct:5.1f}%  "
+                     + r.dim(f"{human_bytes(used)}/{human_bytes(tot)} · wired {wired} · compressed {comp}")
+                     + f"{r.dim(swap_txt)}")
+    else:
+        lines.append("MEM  unavailable")
+
+    # GPU
+    gpu = s.get("gpu")
+    if gpu and gpu.get("device_util") is not None:
+        du = gpu["device_util"]
+        tiler = gpu.get("tiler_util")
+        renderer = gpu.get("renderer_util")
+        mem_used = human_bytes(gpu.get("in_use_bytes")) if gpu.get("in_use_bytes") else "?"
+        cores = gpu.get("cores") or "?"
+        renderer_txt = f" · renderer {renderer}%" if renderer is not None else ""
+        tiler_txt = f" · tiler {tiler}%" if tiler is not None else ""
+        lines.append(f"GPU  {r.bar(du, 22)} {du:5.1f}% device{tiler_txt}{renderer_txt}")
+        lines.append(f"     {r.dim(f'{cores}-core Metal · in use {mem_used}')}")
+        lines.append(f"     {r.dim('ANE power: sudo powermetrics --samplers ane_power,gpu_power -n 1')}")
+    else:
+        lines.append("GPU  unavailable (ioreg failed)")
+
+    # Battery
+    bat = s.get("battery") or {}
+    if bat.get("percent") is not None:
+        src = bat.get("source") or "unknown"
+        ch = "charging" if bat.get("charging") else "on battery"
+        lines.append(f"BATT {bat['percent']:3d}% ({ch} · {src})")
+    else:
+        lines.append(r.dim("BATT no battery"))
+
+    lines.append(r.dim("─" * max(40, width)))
+    lines.append(r.bold("Top processes by CPU") + r.dim(f"  ({s.get('processes_total', 0)} processes)"))
+
+    rows = s.get("processes") or []
+    if not rows:
+        lines.append(r.dim("  (none)"))
+    else:
+        lines.append(r.dim(f"  {'':>8}  {'COMMAND':<34} {'%CPU':>7}  {'MEM':>9}  STATE"))
+    for row in rows:
+        mem = human_bytes(row["mem_bytes"]) if row.get("mem_bytes") else "—"
+        pct = row.get("cpu") or 0.0
+        state = row.get("state", "?")
+        cmd = row["command"]
+        if len(cmd) > 34:
+            cmd = cmd[:31] + "…"
+        pct_txt = r._c("1;31" if pct >= 85 else ("33" if pct >= 60 else "0"), f"{pct:6.1f}%")
+        lines.append(f"  {str(row['pid']):>8}  {cmd:<34} {pct_txt}  {mem:>9}  {r.dim(state) if state == 'sleeping' else state}")
+
+    return lines
+
+
+# ---------------------------------------------------------------------------
+# Live UI
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Live UI
+# ---------------------------------------------------------------------------
+
+def enter_raw_mode():
+    saved = termios.tcgetattr(sys.stdin.fileno())
+    new = termios.tcgetattr(sys.stdin.fileno())
+    new[3] = new[3] & ~(termios.ICANON | termios.ECHO)
+    new[6][termios.VMIN] = 0
+    new[6][termios.VTIME] = 0
+    termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, new)
+    return saved
+
+
+def quit_requested():
+    """Drain stdin; True if q/Esc/Ctrl-C was pressed."""
+    r, _, _ = select.select([sys.stdin], [], [], 0)
+    if not r:
+        return False
+    try:
+        ch = os.read(sys.stdin.fileno(), 16).decode("utf-8", "ignore")
+    except Exception:
+        return False
+    for c in ch:
+        if c in ("q", "Q", "\x03", "\x1b"):
+            return True
+        # bracketed-escape / arrow keys contain ESC; treat any ESC sequence as quit
+        # (already handled above)
+    return False
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="tensormon — nvidia-smi-like CPU/GPU monitor for Apple Silicon",
+        epilog="GPU utilization works without sudo; ANE power requires sudo powermetrics.",
+    )
+    parser.add_argument("--interval", "-i", type=float, default=1.5,
+                        help="refresh interval in seconds (default: 1.5)")
+    parser.add_argument("--once", action="store_true",
+                        help="print a single snapshot and exit")
+    parser.add_argument("--json", action="store_true",
+                        help="print a JSON snapshot and exit")
+    parser.add_argument("--top", "-t", type=int, default=10,
+                        help="number of top processes to show (default: 10)")
+    parser.add_argument("--color", action="store_true",
+                        help="force color on")
+    parser.add_argument("--no-color", action="store_true",
+                        help="disable colored output")
+    args = parser.parse_args()
+
+    use_color = sys.stdout.isatty() and not args.no_color and not args.json
+    if args.color:
+        use_color = True
+
+    if args.json:
+        s = collect_snapshot(args.top, 1.0)
+        if s["cpu"].get("loadavg"):
+            s["cpu"]["loadavg"] = list(s["cpu"]["loadavg"])
+        print(json.dumps(s, indent=2))
+        return
+
+    if args.once or not sys.stdin.isatty():
+        s = collect_snapshot(args.top, 1.0)
+        r = Renderer(use_color, width=shutil.get_terminal_size((100, 40)).columns)
+        print("\n".join(render_snapshot(s, r)))
+        return
+
+    import time
+
+    saved = enter_raw_mode()
+    try:
+        print("\033[2J\033[H", end="", flush=True)
+        while True:
+            cols = shutil.get_terminal_size((100, 40))
+            r = Renderer(use_color, width=cols.columns)
+            s = collect_snapshot(args.top, 1.0)
+            lines = render_snapshot(s, r)
+            lines.append("")
+            lines.append(r.dim(f"  q / Esc to quit — refresh every {args.interval:.1f}s"))
+            print("\033[H\033[2J" + "\n".join(lines), flush=True)
+
+            end = time.time() + args.interval
+            quit_now = False
+            while time.time() < end:
+                if quit_requested():
+                    quit_now = True
+                    break
+                time.sleep(0.1)
+            if quit_now:
+                break
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, saved)
+        except Exception:
+            pass
+        try:
+            print("\033[H\033[0J\033[0m", end="", flush=True)
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    main()
